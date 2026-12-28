@@ -72,9 +72,9 @@ ak_resolve_flow() {
 ak_resolve_scopes() {
   [ "$#" -eq 0 ] && { echo "[]"; return 0; }
   _ars_names=$(printf '%s\n' "$@" | jq -R . | jq -s -c .)
-  _ars_json=$(ak_get "/propertymappings/provider/scope/")
+  _ars_json=$(ak_get "/propertymappings/provider/scope/?page_size=1000")
   if ! echo "$_ars_json" | jq -e '.results' >/dev/null 2>&1; then
-    _ars_json=$(ak_get "/propertymappings/scope/")
+    _ars_json=$(ak_get "/propertymappings/scope/?page_size=1000")
   fi
   _ars_out=$(echo "$_ars_json" | jq -c --argjson names "$_ars_names" \
     '[.results[] | select(.scope_name as $s | $names | index($s)) | .pk]' 2>/dev/null)

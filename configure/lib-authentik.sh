@@ -307,6 +307,172 @@ ak_oidc_ensure_app() {
   return 0
 }
 
+# Idempotently ensure an OpenID Connect public client that shares Authentik's
+# global issuer. This is needed by OpenCloud clients, whose client IDs are fixed
+# and whose tokens must share one issuer and signing key.
+# Sets globals: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_PROVIDER_PK
+# Args:
+#   $1 NAME             provider/application display name
+#   $2 SLUG             application slug
+#   $3 CLIENT_ID        fixed public client ID
+#   $4 REDIRECT_URIS    JSON array of {matching_mode, url} objects
+#   $5 SCOPE_NAMES      space-separated mapping names
+#   $6 AUTH_FLOW_SLUG   authorization flow slug
+#   $7 INVAL_FLOW_SLUG  invalidation flow slug
+#   $8 LAUNCH_URL       application launch URL
+#   $9 SIGNING_KEY      shared key-bearing certificate UUID
+#   $10 LOGOUT_URI      optional back-channel logout URI
+ak_oidc_ensure_public_app() {
+  _aop_name="$1"
+  _aop_slug="$2"
+  _aop_client_id="$3"
+  _aop_redirects="$4"
+  _aop_scope_names="$5"
+  _aop_auth_slug="$6"
+  _aop_inval_slug="$7"
+  _aop_launch="$8"
+  _aop_signkey="$9"
+  _aop_logout_uri="${10:-}"
+
+  OIDC_CLIENT_ID=""
+  OIDC_CLIENT_SECRET=""
+  OIDC_PROVIDER_PK=""
+
+  if ! echo "$_aop_redirects" | jq -e '
+    type == "array" and length > 0 and
+    all(.[]; (.matching_mode == "strict" or .matching_mode == "regex")
+      and (.url | type == "string" and length > 0))
+  ' >/dev/null 2>&1; then
+    echo "  [!] Invalid redirect URI list for '${_aop_slug}'" >&2
+    return 1
+  fi
+
+  if [ -z "$_aop_name" ] || [ -z "$_aop_slug" ] || [ -z "$_aop_client_id" ] || [ -z "$_aop_signkey" ]; then
+    echo "  [!] Missing required public OIDC provider settings for '${_aop_slug}'" >&2
+    return 1
+  fi
+
+  _aop_auth_flow=$(ak_resolve_flow "$_aop_auth_slug")
+  _aop_inval_flow=$(ak_resolve_flow "$_aop_inval_slug")
+  if [ -z "$_aop_auth_flow" ] || [ -z "$_aop_inval_flow" ]; then
+    echo "  [!] Could not resolve Authentik flows for '${_aop_slug}'" >&2
+    return 1
+  fi
+
+  # Word splitting is intentional: scope names are supplied as a space-separated list.
+  # shellcheck disable=SC2086
+  _aop_scopes_json=$(ak_resolve_scopes $_aop_scope_names)
+  _aop_scope_count=$(printf '%s\n' $_aop_scope_names | wc -l | tr -d ' ')
+  if ! echo "$_aop_scopes_json" | jq -e --argjson n "$_aop_scope_count" 'length == $n' >/dev/null 2>&1; then
+    echo "  [!] Could not resolve every requested scope mapping for '${_aop_slug}'" >&2
+    return 1
+  fi
+
+  _aop_payload=$(jq -n \
+    --arg name "$_aop_name" \
+    --arg client_id "$_aop_client_id" \
+    --arg auth_flow "$_aop_auth_flow" \
+    --arg inval_flow "$_aop_inval_flow" \
+    --argjson redirects "$_aop_redirects" \
+    --argjson scopes "$_aop_scopes_json" \
+    --arg signkey "$_aop_signkey" \
+    --arg logout_uri "$_aop_logout_uri" \
+    '{name:$name, client_id:$client_id, client_type:"public", issuer_mode:"global",
+      authorization_flow:$auth_flow, invalidation_flow:$inval_flow,
+      grant_types:["authorization_code","refresh_token"],
+      redirect_uris:$redirects, property_mappings:$scopes, signing_key:$signkey}
+     + (if $logout_uri != "" then
+          {logout_uri:$logout_uri, logout_method:"backchannel"}
+        else {} end)')
+
+  _aop_existing=$(ak_get "/core/applications/?slug=${_aop_slug}&superuser_full_list=true")
+  _aop_provider_pk=$(echo "$_aop_existing" | jq -r \
+    --arg slug "$_aop_slug" \
+    '.results[] | select(.slug == $slug) | .provider // empty' 2>/dev/null | head -1)
+
+  if [ -z "$_aop_provider_pk" ]; then
+    _aop_name_enc=$(printf '%s' "$_aop_name" | jq -sRr @uri)
+    _aop_provider_pk=$(ak_get "/providers/oauth2/?name__iexact=${_aop_name_enc}&page_size=1000" | \
+      jq -r --arg name "$_aop_name" \
+        'first(.results[] | select(.name == $name) | .pk) // empty' 2>/dev/null)
+  fi
+
+  if [ -n "$_aop_provider_pk" ]; then
+    _aop_provider_result=$(ak_patch "/providers/oauth2/${_aop_provider_pk}/" "$_aop_payload")
+    if ! echo "$_aop_provider_result" | jq -e '.pk' >/dev/null 2>&1; then
+      _aop_err=$(echo "$_aop_provider_result" | jq -r \
+        'if .detail then .detail elif .client_id then .client_id[0] else tostring end' 2>/dev/null)
+      echo "  [!] Failed to reconcile public OIDC provider '${_aop_name}': ${_aop_err}" >&2
+      return 1
+    fi
+    echo "  [✓] Reconciled public Authentik provider '${_aop_name}'" >&2
+  else
+    _aop_provider_result=$(ak_post "/providers/oauth2/" "$_aop_payload")
+    _aop_provider_pk=$(echo "$_aop_provider_result" | jq -r '.pk // empty' 2>/dev/null)
+    if [ -z "$_aop_provider_pk" ]; then
+      _aop_err=$(echo "$_aop_provider_result" | jq -r \
+        'if .detail then .detail elif .client_id then .client_id[0] else tostring end' 2>/dev/null)
+      echo "  [!] Failed to create public OIDC provider '${_aop_name}': ${_aop_err}" >&2
+      return 1
+    fi
+    echo "  [✓] Created public Authentik provider '${_aop_name}'" >&2
+  fi
+
+  _aop_provider_detail=$(ak_get "/providers/oauth2/${_aop_provider_pk}/")
+  if ! echo "$_aop_provider_detail" | jq -e \
+    --arg id "$_aop_client_id" \
+    --arg key "$_aop_signkey" \
+    --argjson redirects "$_aop_redirects" \
+    --argjson scopes "$_aop_scopes_json" \
+    '(.client_id == $id) and (.client_type == "public") and
+     (.issuer_mode == "global") and (.signing_key == $key) and
+     ((.grant_types | sort) == (["authorization_code","refresh_token"] | sort)) and
+     ((.redirect_uris | map({matching_mode, url})) == ($redirects | map({matching_mode, url}))) and
+     ((.property_mappings | sort) == ($scopes | sort))' >/dev/null 2>&1; then
+    echo "  [!] Authentik provider '${_aop_name}' did not retain the requested public OIDC settings" >&2
+    return 1
+  fi
+
+  _aop_application_count=$(echo "$_aop_existing" | jq -r \
+    --arg slug "$_aop_slug" \
+    '[.results[] | select(.slug == $slug)] | length' 2>/dev/null)
+  if [ "${_aop_application_count:-0}" -gt 0 ] 2>/dev/null; then
+    _aop_app_result=$(ak_patch "/core/applications/${_aop_slug}/" "$(jq -n \
+      --argjson provider "$_aop_provider_pk" \
+      --arg launch "$_aop_launch" \
+      '{provider:$provider, meta_launch_url:$launch}')")
+    if ! echo "$_aop_app_result" | jq -e '.slug' >/dev/null 2>&1; then
+      echo "  [!] Failed to link Authentik application '${_aop_slug}' to its provider" >&2
+      return 1
+    fi
+  else
+    _aop_app_result=$(ak_post "/core/applications/" "$(jq -n \
+      --arg name "$_aop_name" \
+      --arg slug "$_aop_slug" \
+      --argjson provider "$_aop_provider_pk" \
+      --arg launch "$_aop_launch" \
+      '{name:$name, slug:$slug, provider:$provider, meta_launch_url:$launch}')")
+    if ! echo "$_aop_app_result" | jq -e '.pk' >/dev/null 2>&1; then
+      # Recover an application created before a prior run was interrupted.
+      _aop_app_result=$(ak_patch "/core/applications/${_aop_slug}/" "$(jq -n \
+        --argjson provider "$_aop_provider_pk" \
+        --arg launch "$_aop_launch" \
+        '{provider:$provider, meta_launch_url:$launch}')")
+      if ! echo "$_aop_app_result" | jq -e '.slug' >/dev/null 2>&1; then
+        _aop_err=$(echo "$_aop_app_result" | jq -r \
+          'if .detail then .detail elif .slug then .slug[0] else tostring end' 2>/dev/null)
+        echo "  [!] Failed to create Authentik application '${_aop_slug}': ${_aop_err}" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  OIDC_CLIENT_ID="$_aop_client_id"
+  OIDC_CLIENT_SECRET=""
+  OIDC_PROVIDER_PK="$_aop_provider_pk"
+  return 0
+}
+
 # Assign an OAuth2/proxy provider to an Authentik outpost (idempotent).
 # No-op when the outpost name is empty or not found.
 # Args: $1 = outpost name, $2 = provider pk

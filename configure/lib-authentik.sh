@@ -142,7 +142,7 @@ ak_resolve_signing_key() {
 # Args:
 #   $1 NAME            provider/application display name
 #   $2 SLUG            application slug (idempotency key)
-#   $3 REDIRECT_URI    strict redirect URI
+#   $3 REDIRECT_URIS  one strict redirect URI, or several separated by newlines
 #   $4 GRANT_TYPES     space-separated (e.g. "authorization_code refresh_token")
 #   $5 SCOPE_NAMES     space-separated scope names, may be empty (e.g. "openid email profile")
 #   $6 AUTH_FLOW_SLUG  authorization flow slug
@@ -151,7 +151,12 @@ ak_resolve_signing_key() {
 ak_oidc_ensure_app() {
   _aoe_name="$1"
   _aoe_slug="$2"
-  _aoe_redirect="$3"
+  if ! _aoe_redirects_json=$(printf '%s' "$3" | jq -Rsec '
+    split("\n") | select(length > 0 and all(test("^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]+$")))
+    | map({matching_mode:"strict", url:.})'); then
+    echo "  [!] Invalid strict redirect URI list for '${_aoe_slug}'" >&2
+    return 1
+  fi
   _aoe_grants="$4"
   _aoe_scope_names="$5"
   _aoe_auth_slug="$6"
@@ -183,21 +188,18 @@ ak_oidc_ensure_app() {
   if [ -n "$_aoe_provider_pk" ]; then
     echo "  [✓] Authentik application '${_aoe_slug}' already exists (provider: ${_aoe_provider_pk})" >&2
     # Self-heal the existing provider.
-    if [ "$_aoe_scopes_json" != "[]" ]; then
-      ak_patch "/providers/oauth2/${_aoe_provider_pk}/" "$(jq -n \
-        --argjson grants "$_aoe_grants_json" \
-        --arg redirect "$_aoe_redirect" \
-        --argjson scopes "$_aoe_scopes_json" \
-        --arg signkey "$_aoe_signkey" \
-        '{grant_types:$grants, redirect_uris:[{matching_mode:"strict", url:$redirect}], property_mappings:$scopes}
-         + (if $signkey != "" then {signing_key:$signkey} else {} end)')" >/dev/null 2>&1
-    else
-      ak_patch "/providers/oauth2/${_aoe_provider_pk}/" "$(jq -n \
-        --argjson grants "$_aoe_grants_json" \
-        --arg redirect "$_aoe_redirect" \
-        --arg signkey "$_aoe_signkey" \
-        '{grant_types:$grants, redirect_uris:[{matching_mode:"strict", url:$redirect}]}
-         + (if $signkey != "" then {signing_key:$signkey} else {} end)')" >/dev/null 2>&1
+    _aoe_patch=$(ak_patch "/providers/oauth2/${_aoe_provider_pk}/" "$(jq -n \
+      --argjson grants "$_aoe_grants_json" \
+      --argjson redirects "$_aoe_redirects_json" \
+      --argjson scopes "$_aoe_scopes_json" \
+      --arg signkey "$_aoe_signkey" \
+      '{grant_types:$grants, redirect_uris:$redirects}
+       + (if $scopes != [] then {property_mappings:$scopes} else {} end)
+       + (if $signkey != "" then {signing_key:$signkey} else {} end)')")
+    if ! printf '%s' "$_aoe_patch" | jq -e --argjson redirects "$_aoe_redirects_json" \
+      '(.redirect_uris | map({matching_mode, url})) == $redirects' >/dev/null; then
+      echo "  [!] Failed to reconcile redirect URIs for '${_aoe_slug}'" >&2
+      return 1
     fi
     echo "    Ensured grant_types + redirect_uris + signing_key on existing provider" >&2
     _aoe_detail=$(ak_get "/providers/oauth2/${_aoe_provider_pk}/")
@@ -228,15 +230,20 @@ ak_oidc_ensure_app() {
 
   if [ -n "$_aoe_provider_pk" ]; then
     echo "  [i] Reusing orphaned OAuth2 provider '${_aoe_name}' (pk: ${_aoe_provider_pk})" >&2
-    ak_patch "/providers/oauth2/${_aoe_provider_pk}/" "$(jq -n \
+    _aoe_provider_result=$(ak_patch "/providers/oauth2/${_aoe_provider_pk}/" "$(jq -n \
       --arg auth_flow "$_aoe_auth_flow" \
       --arg inval_flow "$_aoe_inval_flow" \
-      --arg redirect "$_aoe_redirect" \
+      --argjson redirects "$_aoe_redirects_json" \
       --argjson grants "$_aoe_grants_json" \
       --argjson scopes "$_aoe_scopes_json" \
       --arg signkey "$_aoe_signkey" \
-      '{authorization_flow:$auth_flow, invalidation_flow:$inval_flow, client_type:"confidential", grant_types:$grants, redirect_uris:[{matching_mode:"strict", url:$redirect}], property_mappings:$scopes}
-       + (if $signkey != "" then {signing_key:$signkey} else {} end)')" >/dev/null 2>&1
+      '{authorization_flow:$auth_flow, invalidation_flow:$inval_flow, client_type:"confidential", grant_types:$grants, redirect_uris:$redirects, property_mappings:$scopes}
+       + (if $signkey != "" then {signing_key:$signkey} else {} end)')")
+    if ! printf '%s' "$_aoe_provider_result" | jq -e --argjson redirects "$_aoe_redirects_json" \
+      '(.redirect_uris | map({matching_mode, url})) == $redirects' >/dev/null; then
+      echo "  [!] Failed to reconcile redirect URIs for orphaned provider '${_aoe_name}'" >&2
+      return 1
+    fi
     _aoe_provider_result=$(ak_get "/providers/oauth2/${_aoe_provider_pk}/")
   else
     echo "  Creating Authentik OAuth2 provider..." >&2
@@ -244,11 +251,11 @@ ak_oidc_ensure_app() {
       --arg name "$_aoe_name" \
       --arg auth_flow "$_aoe_auth_flow" \
       --arg inval_flow "$_aoe_inval_flow" \
-      --arg redirect "$_aoe_redirect" \
+      --argjson redirects "$_aoe_redirects_json" \
       --argjson grants "$_aoe_grants_json" \
       --argjson scopes "$_aoe_scopes_json" \
       --arg signkey "$_aoe_signkey" \
-      '{name:$name, authorization_flow:$auth_flow, invalidation_flow:$inval_flow, client_type:"confidential", grant_types:$grants, redirect_uris:[{matching_mode:"strict", url:$redirect}], property_mappings:$scopes, signing_key:(if $signkey=="" then null else $signkey end)}')")
+      '{name:$name, authorization_flow:$auth_flow, invalidation_flow:$inval_flow, client_type:"confidential", grant_types:$grants, redirect_uris:$redirects, property_mappings:$scopes, signing_key:(if $signkey=="" then null else $signkey end)}')")
     _aoe_provider_pk=$(echo "$_aoe_provider_result" | jq -r '.pk // empty' 2>/dev/null)
     if [ -z "$_aoe_provider_pk" ]; then
       _aoe_err=$(echo "$_aoe_provider_result" | jq -r 'if .detail then .detail elif .name then .name[0] else tostring end' 2>/dev/null)

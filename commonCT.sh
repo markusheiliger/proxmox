@@ -303,20 +303,40 @@ ct_upload_file() {
 }
 
 node_sync_tree() {
-  local node="${1:-}" local_dir="${2:-}" remote_dir="${3:-}" quoted_dir
-  [[ -n "$node" && -d "$local_dir" && -n "$remote_dir" ]] || {
+  local node="${1:-}" local_dir="${2:-}" remote_dir="${3:-}" quoted_dir stage
+  [[ -n "$node" && -d "$local_dir" && -n "$remote_dir" && "$local_dir" != "$remote_dir" ]] || {
     echo "ERROR: node_sync_tree received invalid arguments." >&2
     return 1
   }
   if [[ "$node" == "$(hostname -s)" ]]; then
-    rm -rf -- "$remote_dir"
     mkdir -p -- "$remote_dir"
-    cp -a "${local_dir}/." "$remote_dir/"
+    stage=$(mktemp -d -- "${remote_dir}.sync.XXXXXX") || return 1
+    if ! cp -a "${local_dir}/." "$stage/"; then
+      rm -rf -- "$stage"
+      return 1
+    fi
+    find "$remote_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || {
+      rm -rf -- "$stage"
+      return 1
+    }
+    if ! cp -a "$stage/." "$remote_dir/"; then
+      rm -rf -- "$stage"
+      return 1
+    fi
+    rm -rf -- "$stage"
     return
   fi
   printf -v quoted_dir '%q' "$remote_dir"
   tar -C "$local_dir" -cf - . | ssh -o BatchMode=yes -o ConnectTimeout=10 "$node" \
-    "set -eu; rm -rf -- ${quoted_dir}; mkdir -p -- ${quoted_dir}; tar -C ${quoted_dir} -xf -"
+    "set -eu
+target=${quoted_dir}
+mkdir -p -- \"\$target\"
+stage=\$(mktemp -d -- \"\${target}.sync.XXXXXX\")
+trap 'rm -rf -- \"\$stage\"' EXIT HUP INT TERM
+tar -C \"\$stage\" -xf -
+find \"\$target\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+cp -a \"\$stage/.\" \"\$target/\"
+"
 }
 
 node_fetch_tree() {

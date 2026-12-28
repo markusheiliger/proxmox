@@ -13,6 +13,10 @@ before running its configure script. Delivered copies are generated and must not
 be edited. Code in this directory must remain compatible with Alpine BusyBox
 `sh`.
 
+`ak_oidc_ensure_app` accepts a single strict redirect URI or a newline-separated
+list in its third argument (for example, separate browser and mobile
+callbacks). It reconciles the complete list on refresh.
+
 ## Documentation
 
 - [Configuration](../documentation/configuration.md)
